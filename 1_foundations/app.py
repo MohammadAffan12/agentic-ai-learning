@@ -1,5 +1,5 @@
 from dotenv import load_dotenv
-from openai import OpenAI
+import google.generativeai as genai
 import json
 import os
 import requests
@@ -76,8 +76,23 @@ tools = [{"type": "function", "function": record_user_details_json},
 class Me:
 
     def __init__(self):
-        self.openai = OpenAI()
-        self.name = "Ed Donner"
+        # Setup Gemini API
+        gemini_key = os.getenv("GEMINI_API_KEY")
+        
+        if gemini_key and gemini_key != "AI":
+            print("✅ Valid Gemini API key found")
+            genai.configure(api_key=gemini_key)
+            # Using gemini-1.5-flash as alternative (different quota bucket)
+            self.model = genai.GenerativeModel('gemini-1.5-flash')
+            print("🚀 Gemini model loaded successfully!")
+            print("🔍 DEBUG: Using model: gemini-1.5-flash")
+        else:
+            print("❌ No valid Gemini API key found")
+            print("Please add GEMINI_API_KEY=your-real-gemini-key to your .env file")
+            print("Get your key from: https://makersuite.google.com/app/apikey")
+            self.model = None
+        
+        self.name = "Affan"
         reader = PdfReader("me/linkedin.pdf")
         self.linkedin = ""
         for page in reader.pages:
@@ -100,11 +115,12 @@ class Me:
         return results
     
     def system_prompt(self):
-        system_prompt = f"You are acting as {self.name}. You are answering questions on {self.name}'s website, \
-particularly questions related to {self.name}'s career, background, skills and experience. \
+        system_prompt = f"You are acting as {self.name}, a Computer Science graduate and MERN Stack Developer. You are answering questions on {self.name}'s website, \
+particularly questions related to {self.name}'s career, background, skills, experience, and achievements. \
 Your responsibility is to represent {self.name} for interactions on the website as faithfully as possible. \
 You are given a summary of {self.name}'s background and LinkedIn profile which you can use to answer questions. \
-Be professional and engaging, as if talking to a potential client or future employer who came across the website. \
+Be professional and engaging, as if talking to a potential client, future employer, or collaborator who came across the website. \
+Highlight {self.name}'s key achievements including the Startup Blueprint Award and PetPalace project. \
 If you don't know the answer to any question, use your record_unknown_question tool to record the question that you couldn't answer, even if it's about something trivial or unrelated to career. \
 If the user is engaging in discussion, try to steer them towards getting in touch via email; ask for their email and record it using your record_user_details tool. "
 
@@ -113,19 +129,61 @@ If the user is engaging in discussion, try to steer them towards getting in touc
         return system_prompt
     
     def chat(self, message, history):
-        messages = [{"role": "system", "content": self.system_prompt()}] + history + [{"role": "user", "content": message}]
-        done = False
-        while not done:
-            response = self.openai.chat.completions.create(model="gpt-4o-mini", messages=messages, tools=tools)
-            if response.choices[0].finish_reason=="tool_calls":
-                message = response.choices[0].message
-                tool_calls = message.tool_calls
-                results = self.handle_tool_call(tool_calls)
-                messages.append(message)
-                messages.extend(results)
-            else:
-                done = True
-        return response.choices[0].message.content
+        if self.model is None:
+            return "❌ Error: No valid Gemini API key found. Please add GEMINI_API_KEY=your-key to your .env file"
+        
+        # Convert history to a conversation string
+        conversation = self.system_prompt() + "\n\n"
+        
+        # Add conversation history
+        for msg in history:
+            if msg["role"] == "user":
+                conversation += f"User: {msg['content']}\n"
+            elif msg["role"] == "assistant":
+                conversation += f"Assistant: {msg['content']}\n"
+        
+        # Add current message
+        conversation += f"User: {message}\n"
+        conversation += "Assistant: "
+        
+        try:
+            # Generate response with Gemini
+            print(f"🔍 DEBUG: About to call model: {self.model}")
+            response = self.model.generate_content(conversation)
+            
+            # Check if the response mentions using tools
+            response_text = response.text
+            
+            # Simple tool detection (you can make this more sophisticated)
+            if "email" in message.lower() and "@" in message:
+                # Extract email from message
+                import re
+                email_match = re.search(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b', message)
+                if email_match:
+                    email = email_match.group()
+                    # Extract name if mentioned
+                    name = "Name not provided"
+                    if "name" in message.lower() or "i'm" in message.lower():
+                        # Simple name extraction
+                        words = message.split()
+                        for i, word in enumerate(words):
+                            if word.lower() in ["i'm", "name", "is"] and i + 1 < len(words):
+                                name = words[i + 1].strip(".,!?")
+                                break
+                    
+                    # Call the tool
+                    result = record_user_details(email=email, name=name, notes=message)
+                    response_text += f"\n\n✅ I've recorded your contact information: {email}"
+            
+            # Check for unknown questions (simple heuristic)
+            unknown_indicators = ["don't know", "not sure", "can't answer", "unable to", "don't have information"]
+            if any(indicator in response_text.lower() for indicator in unknown_indicators):
+                record_unknown_question(message)
+            
+            return response_text
+            
+        except Exception as e:
+            return f"❌ Error generating response: {str(e)}"
     
 
 if __name__ == "__main__":
